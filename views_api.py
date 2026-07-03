@@ -309,15 +309,20 @@ async def api_lnurl_info(
 @handle_api_error
 async def api_get_asset_rate(
     asset_id: str,
-    amount: int = Query(1, description="Amount to get rate for (ignored, always uses 1)"),
     wallet: WalletTypeInfo = Depends(require_admin_key),
 ):
     """
-    Get current RFQ rate for an asset.
+    Get the current RFQ rate for an asset, as a display estimate.
 
-    CRITICAL DISCOVERY: The oracle returns a FIXED BUDGET, not a market rate.
-    We MUST always request for exactly 1 base unit to get consistent rates,
-    regardless of the actual amount the user wants to transact.
+    tapd's RFQ `ask_asset_rate` is a FixedPoint giving the asset-to-BTC conversion
+    rate = coefficient / 10**scale, expressed in the asset's BASE units per BTC.
+    We convert that to sats per display unit:
+        sats_per_base_unit    = 1e8 * 10**scale / coefficient   (1 BTC = 1e8 sats)
+        sats_per_display_unit = sats_per_base_unit * 10**decimal_display
+
+    NOTE: this endpoint is informational (display only). Actual payment pricing is
+    negotiated daemon-side during AddInvoice / SendPayment. The exact figure depends
+    on the configured price oracle and should be validated against your deployment.
 
     Returns rate in sats per display unit.
     """
@@ -354,22 +359,16 @@ async def api_get_asset_rate(
         if not peer_pubkey:
             return {"error": "No peer found with channel for this asset", "rate_per_unit": None}
 
-        # The mock oracle returns a fixed coefficient regardless of amount.
-        # We need to request a meaningful amount to get a usable rate.
-        # For assets with decimals, request 1 display unit worth of base units.
-        if asset_decimals > 0:
-            # For 3 decimals: request 1000 base units (= 1 display unit)
-            STANDARD_REQUEST_AMOUNT = 10 ** asset_decimals
-        else:
-            # For 0 decimals: 1 base unit = 1 display unit
-            STANDARD_REQUEST_AMOUNT = 1
+        # Request one display unit's worth of base units so the oracle returns a
+        # usable quote. The per-unit rate computed below is independent of this amount.
+        request_amount = (10 ** asset_decimals) if asset_decimals > 0 else 1
 
-        log_info(API, f"RFQ - Requesting rate for {STANDARD_REQUEST_AMOUNT} base units (= 1 display unit, decimals={asset_decimals})")
+        log_debug(API, f"RFQ - requesting quote for {request_amount} base units (= 1 display unit, decimals={asset_decimals})")
 
         # Create buy order request
         buy_order_request = rfq_pb2.AddAssetBuyOrderRequest(
             asset_specifier=rfq_pb2.AssetSpecifier(asset_id=bytes.fromhex(asset_id)),
-            asset_max_amt=STANDARD_REQUEST_AMOUNT,
+            asset_max_amt=request_amount,
             expiry=int((datetime.now(timezone.utc) + timedelta(minutes=1)).timestamp()),
             timeout_seconds=5,
             peer_pub_key=bytes.fromhex(peer_pubkey)
@@ -382,44 +381,30 @@ async def api_get_asset_rate(
             quote = buy_order_response.accepted_quote
             rate_info = quote.ask_asset_rate
 
-            log_info(API, f"RFQ - Requested: {STANDARD_REQUEST_AMOUNT} base units (= 1 display unit)")
-            log_info(API, f"RFQ - Oracle confirmed: {quote.asset_max_amount} units")
-            log_info(API, f"RFQ - Raw coefficient: {rate_info.coefficient}, scale: {rate_info.scale}")
+            log_debug(API, f"RFQ - oracle confirmed {quote.asset_max_amount} units; "
+                           f"ask_asset_rate coefficient={rate_info.coefficient}, scale={rate_info.scale}")
 
-            # ==========================================
-            # RFQ ORACLE QUIRK - READ THIS FIRST!
-            # ==========================================
-            # The oracle returns a FIXED BUDGET (not a rate!).
-            # We ALWAYS request exactly 1 display unit to get consistent pricing.
-            #
-            # Example for debug2coin (decimals=3):
-            #   Request: 1000 base units (= 1 display unit)
-            #   Oracle returns: coefficient=100000, scale=0
-            #
-            # The coefficient is in CENTISATS (NOT millisats!):
-            #   100000 centisats = 1000 sats
-            #
-            # Math breakdown:
-            #   1. Apply scale: 100000 / (10^0) = 100000 centisats
-            #   2. Convert to sats: 100000 / 100 = 1000 sats
-            #   3. Result: 1000 sats per display unit ✓
-            # ==========================================
+            # ask_asset_rate is the asset->BTC conversion rate as a FixedPoint:
+            #     rate = coefficient / 10**scale   (asset BASE units per BTC)
+            # Convert to sats (1 BTC = 100_000_000 sats), then to display units.
+            coefficient = float(rate_info.coefficient)
+            if coefficient <= 0:
+                return {"error": "Oracle returned a non-positive rate", "rate_per_unit": None}
 
-            # Step 1: Apply the scale factor (usually 0, so this is typically a no-op)
-            cost_in_centisats = float(rate_info.coefficient) / (10 ** rate_info.scale)
+            asset_base_units_per_btc = coefficient / (10 ** rate_info.scale)
+            sats_per_base_unit = 100_000_000 / asset_base_units_per_btc
+            sats_per_display_unit = sats_per_base_unit * (10 ** asset_decimals)
 
-            # Step 2: Convert centisats to sats
-            # CRITICAL: Coefficient is in centisats (1/100 sat), discovered through trial & error
-            cost_in_sats = cost_in_centisats / 100
+            log_debug(API, f"RFQ - rate: {sats_per_display_unit} sats/display-unit "
+                           f"({sats_per_base_unit} sats/base-unit)")
+            log_warning(API, "RFQ /rate is a display estimate; validate against your price oracle before relying on it")
 
-            log_info(API, f"RFQ - Calculated rate: {cost_in_sats} sats per display unit")
-
-            # This rate applies to 1 display unit (the amount we requested)
             return {
                 "asset_id": asset_id,
-                "amount": STANDARD_REQUEST_AMOUNT,
-                "rate_per_unit": cost_in_sats,
-                "total_sats": cost_in_sats,
+                "amount": request_amount,
+                "rate_per_unit": sats_per_display_unit,
+                "total_sats": sats_per_display_unit,
+                "rate_per_base_unit": sats_per_base_unit,
                 "quote_id": quote.id.hex(),
                 "decimals": asset_decimals
             }

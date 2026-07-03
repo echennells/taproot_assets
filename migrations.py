@@ -258,15 +258,66 @@ async def m007_add_extra_to_invoices(db):
     """Add extra field to invoices table for cross-extension metadata."""
     try:
         invoices_table = get_table_name("invoices")
-        
+
         await db.execute(
             f"""
             ALTER TABLE {invoices_table}
             ADD COLUMN extra TEXT;
             """
         )
-        
+
         logger.info("Added extra column to invoices table for cross-extension support")
     except Exception as e:
         # Column might already exist
         logger.warning(f"Error in migration m007_add_extra_to_invoices: {str(e)}")
+
+
+async def m008_add_group_key_columns(db):
+    """
+    Add nullable group_key columns to asset_balances and asset_transactions.
+
+    A group key ties together all fungible tranches of a Taproot Asset (re-issuance
+    mints new asset_ids that share one group key). Accounting keys on the effective
+    key COALESCE(group_key, asset_id) so tranches aggregate into one balance.
+
+    The columns are nullable and additive: existing rows keep group_key = NULL and
+    continue to be keyed on asset_id, so this migration is non-destructive and needs
+    no backfill to remain correct for ungrouped assets. A separate, tapd-driven
+    backfill (asset_id -> group_key) is required only to aggregate assets that were
+    already recorded before this migration.
+    """
+    balances_table = get_table_name("asset_balances")
+    transactions_table = get_table_name("asset_transactions")
+
+    for table in (balances_table, transactions_table):
+        try:
+            await db.execute(
+                f"""
+                ALTER TABLE {table}
+                ADD COLUMN group_key TEXT;
+                """
+            )
+            logger.info(f"Added group_key column to {table}")
+        except Exception as e:
+            # Column might already exist
+            logger.warning(f"Error adding group_key to {table} in m008: {str(e)}")
+
+    # Index the balances group_key for effective-key lookups
+    try:
+        index_table = balances_table.split(".")[-1] if db.type == "SQLITE" else balances_table
+        await db.execute(
+            f"""
+            CREATE INDEX IF NOT EXISTS asset_balances_group_key_idx
+            ON {index_table} (group_key);
+            """
+        )
+        tx_index_table = transactions_table.split(".")[-1] if db.type == "SQLITE" else transactions_table
+        await db.execute(
+            f"""
+            CREATE INDEX IF NOT EXISTS asset_transactions_group_key_idx
+            ON {tx_index_table} (group_key);
+            """
+        )
+        logger.info("Added group_key indexes for asset accounting tables")
+    except Exception as e:
+        logger.warning(f"Error adding group_key indexes in m008: {str(e)}")

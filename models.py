@@ -83,6 +83,9 @@ class AssetBalance(BaseModel):
     id: str
     wallet_id: str
     asset_id: str
+    # group_key ties together all fungible tranches of an asset. When present the
+    # balance is keyed on it (COALESCE(group_key, asset_id)); None for ungrouped assets.
+    group_key: Optional[str] = None
     balance: int
     last_payment_hash: Optional[str] = None
     created_at: datetime
@@ -94,6 +97,7 @@ class AssetTransaction(BaseModel):
     id: str
     wallet_id: str
     asset_id: str
+    group_key: Optional[str] = None  # Group key of the asset, when it belongs to a group
     payment_hash: Optional[str] = None
     amount: int
     fee: int = 0
@@ -187,6 +191,7 @@ class ParsedInvoice(BaseModel):
     valid: bool
     asset_id: Optional[str] = None
     destination: Optional[str] = None  # Destination node pubkey
+    decimal_display: Optional[int] = None  # Scale for rendering amount (human = amount / 10**decimal_display)
 
 
 class LnurlPayRequest(BaseModel):

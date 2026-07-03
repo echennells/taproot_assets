@@ -160,17 +160,46 @@ class TaprootParserClient:
             
             # Call the DecodeAssetPayReq RPC
             response = await self.tapchannel_stub.DecodeAssetPayReq(request)
-            
-            # Convert to dict
-            result = {}
-            for field in ['asset_id', 'asset_amount', 'payment_addr', 'payment_hash', 'timestamp', 'expiry', 'description']:
-                if hasattr(response, field):
-                    value = getattr(response, field)
-                    if isinstance(value, bytes):
-                        result[field] = value.hex()
-                    else:
-                        result[field] = value
-            
+
+            # Build the result from the real v0.8.0 AssetPayReqResponse fields.
+            # (The previous hardcoded field list harvested names that do not exist
+            # on the response -- only `asset_amount` ever populated.)
+            #
+            # `asset_amount` is the invoice amount denominated in the asset's BASE
+            # units; keep it raw -- payments transact in integer base units. Callers
+            # that need a human value divide by 10**decimal_display.
+            result: Dict[str, Any] = {
+                "asset_amount": response.asset_amount,
+            }
+
+            # decimal_display: scale for rendering (human = asset_amount / 10**dd).
+            if response.HasField("decimal_display"):
+                result["decimal_display"] = response.decimal_display.decimal_display
+
+            # asset_group: the group key shared by all tranches of a fungible asset.
+            if response.HasField("asset_group"):
+                group = response.asset_group
+                group_key = group.tweaked_group_key or group.raw_group_key
+                if group_key:
+                    result["group_key"] = group_key.hex()
+
+            # genesis_info echoes the asset the request was decoded against.
+            # NOTE: this is the asset_id we supplied, not an intrinsic property of
+            # the (asset-agnostic) BOLT11 invoice -- do not treat it as discovery.
+            if response.HasField("genesis_info") and response.genesis_info.asset_id:
+                gi_asset_id = response.genesis_info.asset_id
+                result["asset_id"] = gi_asset_id.hex() if isinstance(gi_asset_id, bytes) else gi_asset_id
+
+            # The embedded lnd PayReq carries the real BOLT11 fields.
+            if response.HasField("pay_req"):
+                pr = response.pay_req
+                result["payment_hash"] = pr.payment_hash
+                result["destination"] = pr.destination
+                result["description"] = pr.description
+                result["timestamp"] = pr.timestamp
+                result["expiry"] = pr.expiry
+                result["payment_addr"] = pr.payment_addr.hex() if isinstance(pr.payment_addr, bytes) else pr.payment_addr
+
             return result
         except Exception as e:
             log_error(PARSER, f"Error decoding asset payment request: {str(e)}")

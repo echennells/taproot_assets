@@ -58,7 +58,9 @@ RUN tar -xzf /app/lnbits/extensions/taproot_assets/tapd_grpc_files.tar.gz -C /ap
 
 **What these files provide:**
 - `lnd_grpc_files.tar.gz`: Contains LND protocol buffers (lightning_pb2.py, invoices_pb2.py, router_pb2.py, etc.)
-- `tapd_grpc_files.tar.gz`: Contains Taproot Assets protocol buffers (taprootassets_pb2.py, assetwallet_pb2.py, rfq_pb2.py, etc.)
+- `tapd_grpc_files.tar.gz`: Contains Taproot Assets protocol buffers (taprootassets_pb2.py, assetwallet_pb2.py, rfq_pb2.py, tapcommon_pb2.py, etc.)
+
+> **Upstream versions:** these stubs are generated from **tapd `v0.8.0`** protos and **lnd `v0.21.0-beta`** protos (as bundled in Lightning Terminal `v0.17.0-alpha`), using the protobuf `4.25` Python runtime (forward-compatible with newer protobuf runtimes). tapd `v0.8.0` adds a shared `tapcommon.proto`, so `tapd_grpc_files.tar.gz` now also ships `tapcommon_pb2.py`.
 
 These files enable the extension to communicate with:
 - LND via gRPC (for Lightning network operations)

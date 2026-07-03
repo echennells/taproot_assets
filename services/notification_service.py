@@ -234,11 +234,15 @@ class NotificationService:
             # Filter to only include assets with channel info
             filtered_assets = [asset for asset in assets if asset.get("channel_info")]
             
-            # Add user balance information
+            # Add user balance information (group-aware). Resolve the group key so
+            # grouped/fungible assets report their aggregated balance, not 0. The
+            # resolver is best-effort (local import avoids a circular dependency).
+            from .asset_service import AssetService
             for asset in filtered_assets:
                 asset_id_check = asset.get("asset_id")
                 if asset_id_check:
-                    balance = await get_asset_balance(wallet_id, asset_id_check)
+                    group_key = await AssetService.get_group_key_for_asset(asset_id_check)
+                    balance = await get_asset_balance(wallet_id, asset_id_check, group_key=group_key)
                     asset["user_balance"] = balance.balance if balance else 0
             
             if filtered_assets:

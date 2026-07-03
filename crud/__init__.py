@@ -28,13 +28,13 @@ get_asset_balance = TransactionService.get_asset_balance
 get_wallet_asset_balances = TransactionService.get_wallet_asset_balances
 
 # For backward compatibility in function signatures
-async def update_asset_balance(wallet_id, asset_id, amount_change, payment_hash=None, conn=None):
+async def update_asset_balance(wallet_id, asset_id, amount_change, payment_hash=None, group_key=None, conn=None):
     """
     Update asset balance without creating a transaction record.
     """
     tx_type = "credit" if amount_change > 0 else "debit"
     amount = abs(amount_change)
-    
+
     _, _, balance = await TransactionService.record_transaction(
         wallet_id=wallet_id,
         asset_id=asset_id,
@@ -42,7 +42,8 @@ async def update_asset_balance(wallet_id, asset_id, amount_change, payment_hash=
         tx_type=tx_type,
         payment_hash=payment_hash,
         create_tx_record=False,
+        group_key=group_key,
         conn=conn
     )
-    
+
     return balance

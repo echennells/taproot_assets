@@ -60,14 +60,14 @@ class PaymentService:
                 import hashlib
                 import time
                 rfq_session_id = hashlib.sha256(f"{data.payment_request}{time.time()}".encode()).hexdigest()[:16]
-                log_info(PAYMENT, f"RFQ_DEBUG: Session {rfq_session_id} - Starting payment process")
-                log_info(PAYMENT, f"RFQ_DEBUG: Session {rfq_session_id} - Asset ID: {data.asset_id}")
-                log_info(PAYMENT, f"RFQ_DEBUG: Session {rfq_session_id} - Fee limit: {data.fee_limit_sats}")
+                log_debug(PAYMENT, f"RFQ_DEBUG: Session {rfq_session_id} - Starting payment process")
+                log_debug(PAYMENT, f"RFQ_DEBUG: Session {rfq_session_id} - Asset ID: {data.asset_id}")
+                log_debug(PAYMENT, f"RFQ_DEBUG: Session {rfq_session_id} - Fee limit: {data.fee_limit_sats}")
                 
                 # Parse the invoice to get payment details
                 parsed_invoice = await cls.parse_invoice(data.payment_request)
-                log_info(PAYMENT, f"RFQ_DEBUG: Session {rfq_session_id} - Invoice amount: {parsed_invoice.amount}")
-                log_info(PAYMENT, f"RFQ_DEBUG: Session {rfq_session_id} - Payment hash: {parsed_invoice.payment_hash}")
+                log_debug(PAYMENT, f"RFQ_DEBUG: Session {rfq_session_id} - Invoice amount: {parsed_invoice.amount}")
+                log_debug(PAYMENT, f"RFQ_DEBUG: Session {rfq_session_id} - Payment hash: {parsed_invoice.payment_hash}")
                 
                 # Determine the payment type if not forced
                 if force_payment_type:
@@ -79,7 +79,7 @@ class PaymentService:
                     )
                     log_info(PAYMENT, f"Payment type determined: {payment_type}")
                 
-                log_info(PAYMENT, f"RFQ_DEBUG: Session {rfq_session_id} - Payment type: {payment_type}")
+                log_debug(PAYMENT, f"RFQ_DEBUG: Session {rfq_session_id} - Payment type: {payment_type}")
                 
                 # Reject self-payments
                 if payment_type == "self":
@@ -273,7 +273,7 @@ class PaymentService:
             try:
                 # Get channel balances before payment using existing Lightning stub
                 channels_before = await taproot_wallet.node.ln_stub.ListChannels(lightning_pb2.ListChannelsRequest())
-                log_info(PAYMENT, f"RFQ_DEBUG: Channels before payment: {len(channels_before.channels)} channels")
+                log_debug(PAYMENT, f"RFQ_DEBUG: Channels before payment: {len(channels_before.channels)} channels")
                 
                 # Check if we have sufficient Bitcoin balance for Lightning routing
                 total_local_balance = 0
@@ -281,7 +281,7 @@ class PaymentService:
                 min_htlc_amount = 0
                 for ch in channels_before.channels:
                     if ch.active:
-                        log_info(PAYMENT, f"RFQ_DEBUG: Channel {ch.channel_point[:30]}... - Local: {ch.local_balance}, Remote: {ch.remote_balance}")
+                        log_debug(PAYMENT, f"RFQ_DEBUG: Channel {ch.channel_point[:30]}... - Local: {ch.local_balance}, Remote: {ch.remote_balance}")
                         total_local_balance += ch.local_balance
                         total_local_reserve += ch.local_constraints.chan_reserve_sat
                         # Use dust limit as minimum for Taproot Asset payments (354 sats)
@@ -300,7 +300,7 @@ class PaymentService:
                 # Re-raise HTTP exceptions
                 raise
             except Exception as e:
-                log_warning(PAYMENT, f"RFQ_DEBUG: Could not get channel state before: {e}")
+                log_debug(PAYMENT, f"RFQ_DEBUG: Could not get channel state before: {e}")
             
             # Smart peer selection: If no peer specified, try to find the right one
             peer_to_use = data.peer_pubkey
@@ -363,12 +363,12 @@ class PaymentService:
             # RFQ Debug: Get channel state after payment
             try:
                 channels_after = await taproot_wallet.node.ln_stub.ListChannels(lightning_pb2.ListChannelsRequest())
-                log_info(PAYMENT, f"RFQ_DEBUG: Channels after payment: {len(channels_after.channels)} channels")
+                log_debug(PAYMENT, f"RFQ_DEBUG: Channels after payment: {len(channels_after.channels)} channels")
                 for ch in channels_after.channels:
                     if ch.active:
-                        log_info(PAYMENT, f"RFQ_DEBUG: Channel {ch.channel_point[:30]}... - Local: {ch.local_balance}, Remote: {ch.remote_balance}")
+                        log_debug(PAYMENT, f"RFQ_DEBUG: Channel {ch.channel_point[:30]}... - Local: {ch.local_balance}, Remote: {ch.remote_balance}")
             except Exception as e:
-                log_warning(PAYMENT, f"RFQ_DEBUG: Could not get channel state after: {e}")
+                log_debug(PAYMENT, f"RFQ_DEBUG: Could not get channel state after: {e}")
 
             # Verify payment success
             if "status" in payment_result and payment_result["status"] != "success":
@@ -459,6 +459,8 @@ class PaymentService:
             description = decoded.description if hasattr(decoded, "description") else ""
             asset_id = None
             asset_amount = None
+            decimal_display = None
+            decoded_destination = None  # payee pubkey recovered by tapd/lnd from the invoice
             
             try:
                 # Get raw assets from AssetService
@@ -489,6 +491,11 @@ class PaymentService:
                             asset_amount = float(decoded_result['asset_amount'])
                             asset_id = asset_id_to_try  # Note: This is just for reference, actual payment will use client-provided asset_id
                             log_info(API, f"Extracted invoice amount={asset_amount} using first available asset")
+                            # v0.8.0 DecodeAssetPayReq surfaces these directly.
+                            decimal_display = decoded_result.get('decimal_display')
+                            # Prefer the payee that lnd recovered from the invoice; the
+                            # bolt11 `payee`/`n` tag is usually absent (see below).
+                            decoded_destination = decoded_result.get('destination') or None
                         else:
                             raise Exception("Response does not contain asset_amount")
                     else:
@@ -504,12 +511,16 @@ class PaymentService:
                 log_error(API, error_msg)
                 raise Exception(error_msg)
             
-            # Extract destination node if available
-            destination = None
-            if hasattr(decoded, 'payee') and decoded.payee:
+            # Extract destination node. Prefer the payee recovered by tapd/lnd via
+            # DecodeAssetPayReq (always present, recovered from the invoice signature);
+            # fall back to the bolt11 `payee`/`n` tag, which is usually absent -- that
+            # gap made the exact-peer-match branch in _process_external_payment dead.
+            destination = decoded_destination
+            if not destination and hasattr(decoded, 'payee') and decoded.payee:
                 destination = decoded.payee
+            if destination:
                 log_info(API, f"Extracted destination node from invoice: {destination[:16]}...")
-            
+
             # Create and return the parsed invoice
             return ParsedInvoice(
                 payment_hash=decoded.payment_hash,
@@ -519,7 +530,8 @@ class PaymentService:
                 timestamp=decoded.date,
                 valid=True,
                 asset_id=asset_id,
-                destination=destination
+                destination=destination,
+                decimal_display=decimal_display
             )
     
     @staticmethod

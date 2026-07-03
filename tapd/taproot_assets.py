@@ -101,10 +101,22 @@ class TaprootAssetManager:
             # Convert response assets to dictionary format
             assets = []
             for asset in response.assets:
-                # Extract decimal display value from protobuf DecimalDisplay object
-                decimal_display = 0
-                if hasattr(asset, 'decimal_display') and asset.decimal_display:
-                    decimal_display = asset.decimal_display.decimal_display
+                # decimal_display (Asset field 20) is a message that is always present;
+                # the old `hasattr(...) and asset.decimal_display` guard was always true
+                # (a submessage is truthy even when unset). Use HasField to tell a
+                # genuinely-set genesis value from the default of 0.
+                decimal_display = (
+                    asset.decimal_display.decimal_display
+                    if asset.HasField("decimal_display") else 0
+                )
+
+                # group_key ties together every tranche of a fungible asset (re-issuance
+                # mints new asset_ids that share one group key). None for ungrouped assets.
+                group_key = None
+                if asset.HasField("asset_group"):
+                    gk = asset.asset_group.tweaked_group_key or asset.asset_group.raw_group_key
+                    if gk:
+                        group_key = gk.hex()
 
                 assets.append({
                     "name": asset.asset_genesis.name.decode('utf-8') if isinstance(asset.asset_genesis.name, bytes) else asset.asset_genesis.name,
@@ -116,7 +128,8 @@ class TaprootAssetManager:
                     "version": str(asset.version),
                     "is_spent": asset.is_spent,
                     "script_key": asset.script_key.hex() if isinstance(asset.script_key, bytes) else asset.script_key,
-                    "decimal_display": decimal_display
+                    "decimal_display": decimal_display,
+                    "group_key": group_key
                 })
 
             # Get channel assets
@@ -143,6 +156,8 @@ class TaprootAssetManager:
                     "name": channels[0].get("name", "") or "Unknown Asset",
                     "type": "CHANNEL_ONLY",
                     "amount": "0",
+                    "decimal_display": 0,
+                    "group_key": None,
                 })
                 
                 # Add each channel as a separate asset entry
@@ -164,8 +179,12 @@ class TaprootAssetManager:
                         "active": channel.get("active", True)  # Add active status
                     }
                     asset_with_channel["amount"] = str(channel["local_balance"])
-                    # Add decimal_display from channel data to the asset object
-                    asset_with_channel["decimal_display"] = channel.get("decimal_display", 0)
+                    # decimal_display and group_key are copied from base_asset above
+                    # (authoritative ListAssets values). Only fall back to the channel
+                    # custom-data JSON for CHANNEL_ONLY assets absent from ListAssets,
+                    # i.e. when base_asset has no genesis-level decimal_display.
+                    if not base_asset.get("decimal_display"):
+                        asset_with_channel["decimal_display"] = channel.get("decimal_display", 0)
                     result_assets.append(asset_with_channel)
             
             # We're not adding non-channel assets anymore, per the requirements

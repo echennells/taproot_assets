@@ -30,6 +30,7 @@ class TransactionService:
         fee: int = 0,
         description: Optional[str] = None,
         create_tx_record: bool = True,
+        group_key: Optional[str] = None,
         conn=None
     ) -> Tuple[bool, Optional[AssetTransaction], Optional[AssetBalance]]:
         """
@@ -67,6 +68,7 @@ class TransactionService:
                         id=tx_id,
                         wallet_id=wallet_id,
                         asset_id=asset_id,
+                        group_key=group_key,
                         payment_hash=payment_hash,
                         amount=amount,
                         fee=fee,
@@ -74,14 +76,36 @@ class TransactionService:
                         type=tx_type,
                         created_at=now
                     )
-                    
+
                     # Insert transaction record
                     await conn.insert(get_table_name("asset_transactions"), tx)
                     log_info(TRANSFER, f"Transaction record created: {tx_id} for wallet {wallet_id}")
-                
-                # Step 2: Get current balance
-                balance = await TransactionService.get_asset_balance(wallet_id, asset_id, conn=conn)
-                
+
+                # Step 2: Get current balance, keyed on the effective key
+                # (group_key when the asset belongs to a group, else asset_id) so that
+                # all fungible tranches of a grouped asset share one balance row.
+                balance = await TransactionService.get_asset_balance(
+                    wallet_id, asset_id, group_key=group_key, conn=conn
+                )
+
+                # If keying on a group but no group row exists yet, adopt any existing
+                # row for this exact asset_id (e.g. one written before group_key could be
+                # resolved) into the group instead of inserting a second row. The legacy
+                # UNIQUE(wallet_id, asset_id) constraint would otherwise reject the insert,
+                # and this also self-heals a would-be split balance.
+                if balance is None and group_key:
+                    orphan = await (conn or db).fetchone(
+                        f"""
+                        SELECT * FROM {get_table_name('asset_balances')}
+                        WHERE wallet_id = :wallet_id AND asset_id = :asset_id
+                        """,
+                        {"wallet_id": wallet_id, "asset_id": asset_id},
+                        AssetBalance
+                    )
+                    if orphan is not None:
+                        orphan.group_key = group_key
+                        balance = orphan
+
                 # Step 3: Update or create balance
                 if balance:
                     # Update existing balance
@@ -89,12 +113,13 @@ class TransactionService:
                     if payment_hash:
                         balance.last_payment_hash = payment_hash
                     balance.updated_at = now
-                    
-                    # Update in database
+
+                    # Update by primary key so grouped balance rows (whose stored
+                    # asset_id is just the first-seen tranche) are targeted correctly.
                     await conn.update(
                         get_table_name("asset_balances"),
                         balance,
-                        "WHERE wallet_id = :wallet_id AND asset_id = :asset_id"
+                        "WHERE id = :id"
                     )
                 else:
                     # Create new balance
@@ -103,12 +128,13 @@ class TransactionService:
                         id=balance_id,
                         wallet_id=wallet_id,
                         asset_id=asset_id,
+                        group_key=group_key,
                         balance=balance_change,
                         last_payment_hash=payment_hash,
                         created_at=now,
                         updated_at=now
                     )
-                    
+
                     # Insert new balance
                     await conn.insert(get_table_name("asset_balances"), balance)
                 
@@ -120,27 +146,42 @@ class TransactionService:
                 return False, None, None
     
     @staticmethod
-    async def get_asset_balance(wallet_id: str, asset_id: str, conn=None) -> Optional[AssetBalance]:
+    async def get_asset_balance(
+        wallet_id: str, asset_id: str, group_key: Optional[str] = None, conn=None
+    ) -> Optional[AssetBalance]:
         """
-        Get asset balance for a specific wallet and asset.
-        
+        Get asset balance for a specific wallet, keyed on the effective key.
+
+        When group_key is provided the balance is looked up by (wallet_id, group_key)
+        so all fungible tranches of a grouped asset resolve to one row. Otherwise it
+        falls back to (wallet_id, asset_id) among ungrouped rows -- identical to the
+        historical behavior for assets without a group.
+
         Args:
             wallet_id: The wallet ID to get the balance for
             asset_id: The asset ID to get the balance for
+            group_key: Optional group key; when set, takes precedence over asset_id
             conn: Optional database connection to reuse
-            
+
         Returns:
             Optional[AssetBalance]: The asset balance if found, None otherwise
         """
+        table = get_table_name('asset_balances')
+        if group_key:
+            return await (conn or db).fetchone(
+                f"""
+                SELECT * FROM {table}
+                WHERE wallet_id = :wallet_id AND group_key = :group_key
+                """,
+                {"wallet_id": wallet_id, "group_key": group_key},
+                AssetBalance
+            )
         return await (conn or db).fetchone(
             f"""
-            SELECT * FROM {get_table_name('asset_balances')}
-            WHERE wallet_id = :wallet_id AND asset_id = :asset_id
+            SELECT * FROM {table}
+            WHERE wallet_id = :wallet_id AND asset_id = :asset_id AND group_key IS NULL
             """,
-            {
-                "wallet_id": wallet_id,
-                "asset_id": asset_id
-            },
+            {"wallet_id": wallet_id, "asset_id": asset_id},
             AssetBalance
         )
     

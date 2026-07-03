@@ -35,6 +35,23 @@ from ..logging_utils import (
 )
 from ..error_utils import ErrorContext, handle_error
 
+
+async def _resolve_group_key(asset_id: Optional[str]) -> Optional[str]:
+    """
+    Best-effort resolve an asset_id to its group_key so accounting can key on the
+    group (aggregating fungible tranches). Returns None on any failure, in which case
+    callers fall back to keying on asset_id -- so settlement never breaks on this.
+    """
+    if not asset_id:
+        return None
+    try:
+        from .asset_service import AssetService
+        return await AssetService.get_group_key_for_asset(asset_id)
+    except Exception as e:
+        log_debug(TRANSFER, f"group_key resolution failed for {asset_id}: {e}")
+        return None
+
+
 # Define a settlement strategy abstract base class
 class SettlementStrategy(ABC):
     """Base class for settlement strategies."""
@@ -96,6 +113,7 @@ class SettlementStrategy(ABC):
         tx_type: str,
         payment_hash: str,
         description: str,
+        group_key: Optional[str] = None,
         conn=None
     ) -> bool:
         """
@@ -127,6 +145,7 @@ class SettlementStrategy(ABC):
                 payment_hash=payment_hash,
                 description=description,
                 create_tx_record=True,
+                group_key=group_key,
                 conn=conn
             )
             return success
@@ -210,13 +229,17 @@ class InternalPaymentStrategy(SettlementStrategy):
             
             is_self_payment = context.get("is_self_payment", False)
             
+            # Resolve the asset's group key once (best-effort) before the transaction
+            # so the credit aggregates fungible tranches under one balance.
+            group_key = await _resolve_group_key(invoice.asset_id)
+
             # Use transaction context manager to ensure atomicity
             async with transaction() as conn:
                 # Update invoice status to paid
                 status_updated, updated_invoice = await self.update_invoice_status(invoice.id, "paid", conn=conn)
                 if not status_updated:
                     return False, {"error": "Failed to update invoice status"}
-                
+
                 # Credit the recipient
                 credit_success = await self.record_asset_transaction(
                     wallet_id=invoice.wallet_id,
@@ -225,9 +248,10 @@ class InternalPaymentStrategy(SettlementStrategy):
                     tx_type="credit",
                     payment_hash=payment_hash,
                     description=invoice.description or "",
+                    group_key=group_key,
                     conn=conn
                 )
-                
+
                 if not credit_success:
                     return False, {"error": "Failed to record asset transaction"}
             
@@ -294,13 +318,18 @@ class InternalPaymentWithSenderStrategy(SettlementStrategy):
                 log_debug(PAYMENT, "No asset ID available from client or invoice")
                 debit_asset_id = None
                 
+            # Resolve group keys once (best-effort) before the transaction so both the
+            # credit and the debit aggregate fungible tranches under one balance each.
+            credit_group_key = await _resolve_group_key(invoice.asset_id)
+            debit_group_key = await _resolve_group_key(debit_asset_id)
+
             # Use transaction context manager to ensure atomicity
             async with transaction() as conn:
                 # 1. Update invoice status to paid
                 status_updated, updated_invoice = await self.update_invoice_status(invoice.id, "paid", conn=conn)
                 if not status_updated:
                     return False, {"error": "Failed to update invoice status"}
-                
+
                 # 2. Credit the recipient (record transaction and update balance)
                 credit_success = await self.record_asset_transaction(
                     wallet_id=invoice.wallet_id,
@@ -309,9 +338,10 @@ class InternalPaymentWithSenderStrategy(SettlementStrategy):
                     tx_type="credit",
                     payment_hash=payment_hash,
                     description=invoice.description or "",
+                    group_key=credit_group_key,
                     conn=conn
                 )
-                
+
                 # 3. Debit the sender (record transaction and update balance)
                 debit_success = await self.record_asset_transaction(
                     wallet_id=sender_wallet_id,
@@ -320,6 +350,7 @@ class InternalPaymentWithSenderStrategy(SettlementStrategy):
                     tx_type="debit",
                     payment_hash=payment_hash,
                     description=invoice.description or "",
+                    group_key=debit_group_key,
                     conn=conn
                 )
                 
@@ -554,6 +585,8 @@ class SettlementService:
                     
                     # For Lightning payments, update asset balance if invoice exists
                     if not is_internal and invoice:
+                        # Resolve group key (best-effort) before opening the transaction.
+                        group_key = await _resolve_group_key(invoice.asset_id)
                         # Update asset balance if it's not an internal payment
                         async with transaction() as conn:
                             await cls._update_asset_balance(
@@ -562,6 +595,7 @@ class SettlementService:
                                 invoice.asset_amount,
                                 payment_hash,
                                 invoice.description,
+                                group_key=group_key,
                                 conn=conn
                             )
                     
@@ -723,7 +757,10 @@ class SettlementService:
         """
         with ErrorContext("record_payment", PAYMENT):
             log_info(PAYMENT, f"Recording payment: hash={payment_hash[:8]}..., asset_amount={asset_amount}, fee_sats={fee_sats}")
-            
+
+            # Resolve group key (best-effort) so the outgoing debit aggregates fungible tranches.
+            group_key = await _resolve_group_key(asset_id)
+
             # Check if we've already processed this payment hash to avoid duplicates
             is_processed = cache.get(f"taproot:settled:{payment_hash}")
             if is_processed and is_internal:
@@ -789,6 +826,7 @@ class SettlementService:
                             tx_type="debit",  # Outgoing payment
                             payment_hash=payment_hash,
                             description=description or "",
+                            group_key=group_key,
                             conn=tx_conn
                         )
                     
@@ -844,6 +882,7 @@ class SettlementService:
         amount: int,
         payment_hash: str,
         description: Optional[str] = None,
+        group_key: Optional[str] = None,
         conn=None
     ) -> bool:
         """
@@ -875,6 +914,7 @@ class SettlementService:
                     payment_hash=payment_hash,
                     description=description or "",
                     create_tx_record=create_tx_record,
+                    group_key=group_key,
                     conn=conn
                 )
                 
@@ -947,11 +987,13 @@ class SettlementService:
                 # Filter to only include assets with channel info
                 filtered_assets = [asset for asset in assets if asset.get("channel_info")]
                 
-                # Add user balance information
+                # Add user balance information (keyed on the group when present)
                 for asset in filtered_assets:
                     asset_id_check = asset.get("asset_id")
                     if asset_id_check:
-                        balance = await get_asset_balance(invoice.wallet_id, asset_id_check)
+                        balance = await get_asset_balance(
+                            invoice.wallet_id, asset_id_check, group_key=asset.get("group_key")
+                        )
                         asset["user_balance"] = balance.balance if balance else 0
                 
                 # Send assets update notification

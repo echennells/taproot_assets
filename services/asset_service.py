@@ -63,20 +63,33 @@ class AssetService:
             if not user or not user.wallets:
                 return []
             
-            # Get user's wallet asset balances
+            # Get user's wallet asset balances, indexed both by asset_id (ungrouped
+            # rows) and summed by group_key (grouped rows) so fungible tranches of one
+            # asset roll up to a single displayed balance.
             wallet_balances = {}
+            wallet_balances_by_group: Dict[str, int] = {}
             for user_wallet in user.wallets:
                 balances = await get_wallet_asset_balances(user_wallet.id)
                 for balance in balances:
-                    wallet_balances[balance.asset_id] = balance.dict()
-            
-            # Enhance the assets data with user balance information
+                    if balance.group_key:
+                        wallet_balances_by_group[balance.group_key] = (
+                            wallet_balances_by_group.get(balance.group_key, 0) + balance.balance
+                        )
+                    else:
+                        wallet_balances[balance.asset_id] = balance.dict()
+
+            # Enhance the assets data with user balance information. Sum the group-level
+            # rollup and any ungrouped row for the same asset_id so a balance is never
+            # hidden if group resolution split it across a grouped and an ungrouped row.
             for asset in assets_data:
                 asset_id = asset.get("asset_id")
+                group_key = asset.get("group_key")
+                total = 0
+                if group_key and group_key in wallet_balances_by_group:
+                    total += wallet_balances_by_group[group_key]
                 if asset_id in wallet_balances:
-                    asset["user_balance"] = wallet_balances[asset_id]["balance"]
-                else:
-                    asset["user_balance"] = 0
+                    total += wallet_balances[asset_id]["balance"]
+                asset["user_balance"] = total
                     
             # Send WebSocket notification with assets data using NotificationService
             if assets_data:
@@ -84,6 +97,26 @@ class AssetService:
                 
             return assets_data
     
+    @staticmethod
+    async def get_group_key_for_asset(asset_id: str) -> Optional[str]:
+        """
+        Best-effort resolve an asset_id to its group_key using the cached asset list.
+
+        Returns None if the asset has no group, is unknown, or resolution fails --
+        callers then fall back to keying accounting on asset_id (historical behavior).
+        This is intentionally forgiving: it must never raise into a settlement path.
+        """
+        if not asset_id:
+            return None
+        try:
+            assets = await AssetService.get_raw_assets()
+            for asset in assets:
+                if asset.get("asset_id") == asset_id:
+                    return asset.get("group_key")
+        except Exception as e:
+            logger.debug(f"Could not resolve group_key for asset {asset_id}: {e}")
+        return None
+
     @staticmethod
     async def get_raw_assets(force_refresh=False) -> List[Dict[str, Any]]:
         """
@@ -141,7 +174,10 @@ class AssetService:
             HTTPException: If there's an error retrieving the asset balance
         """
         with ErrorContext("get_asset_balance", ASSET):
-            balance = await get_asset_balance(wallet.wallet.id, asset_id)
+            # Resolve the group key so grouped (fungible) assets aggregate correctly;
+            # falls back to asset_id keying when ungrouped or resolution fails.
+            group_key = await AssetService.get_group_key_for_asset(asset_id)
+            balance = await get_asset_balance(wallet.wallet.id, asset_id, group_key=group_key)
             if not balance:
                 return {"wallet_id": wallet.wallet.id, "asset_id": asset_id, "balance": 0}
             return balance
